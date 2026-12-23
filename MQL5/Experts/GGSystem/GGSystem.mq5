@@ -80,25 +80,6 @@ bool Unmark(const string suffix)
 
 int OnInit()
 {
-   if(SymbolInfoString(_Symbol,SYMBOL_CURRENCY_BASE)!="XAU" ||
-      SymbolInfoString(_Symbol,SYMBOL_CURRENCY_PROFIT)!="USD")
-   {
-      Print("Attach GGSystem to your broker's XAUUSD symbol.");
-      return INIT_FAILED;
-   }
-   if(AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
-   {
-      Print("GGSystem requires a hedging account for independent long/short SL and TP.");
-      return INIT_FAILED;
-   }
-   if(!MathIsValidNumber(InpEntryDistance) || !MathIsValidNumber(InpTakeProfit) ||
-      !MathIsValidNumber(InpStopLoss) || InpEntryDistance<=0 || InpTakeProfit<=0 ||
-      InpStopLoss<=0 || InpMagic==0 || InpRetrySeconds<1 ||
-      InpCloseBeforeSessionEndMinutes<1 || InpCloseBeforeSessionEndMinutes>=1440 || !ValidVolume())
-   {
-      Print("Invalid distance, volume, magic or retry interval.");
-      return INIT_PARAMETERS_INCORRECT;
-   }
    long modes=SymbolInfoInteger(_Symbol,SYMBOL_ORDER_MODE);
    if((modes & SYMBOL_ORDER_LIMIT)==0 || (modes & SYMBOL_ORDER_SL)==0 ||
       (modes & SYMBOL_ORDER_TP)==0)
