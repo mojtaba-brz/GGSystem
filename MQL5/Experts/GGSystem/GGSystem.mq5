@@ -278,7 +278,8 @@ void OnTick()
    MqlTick tick={};
    MqlRates daily[1];
    if(!SymbolInfoTick(_Symbol,tick) || CopyRates(_Symbol,PERIOD_D1,0,1,daily)!=1 ||
-      daily[0].time<=0 || daily[0].open<=0 || tick.time<daily[0].time)
+      daily[0].time<=0 || daily[0].open<=0 || tick.time<daily[0].time ||
+      tick.time>=daily[0].time+PeriodSeconds(PERIOD_D1))
       return;
    if(daily[0].time!=g_day)
    {
