@@ -13,6 +13,7 @@ input ulong  InpMagic         = 26001223;
 input bool   InpTradeCurrentDayOnStart = false;
 input int    InpRetrySeconds  = 30;
 input ulong  InpCloseDeviationPoints = 20; // market-close deviation
+input int    InpCloseBeforeSessionEndMinutes = 5;
 
 datetime g_day=0, g_next_attempt=0;
 bool g_eligible=false, g_buy_done=false, g_sell_done=false;
@@ -20,7 +21,8 @@ bool g_live=false;
 string g_key="";
 GGLevels g_levels;
 bool g_levels_ok=false;
-datetime g_tp_time=0, g_history_from=0;
+datetime g_tp_time=0, g_history_from=0, g_cutoff=0;
+bool g_eod_locked=false;
 bool g_cleanup=false;
 CTrade g_trade;
 
@@ -91,7 +93,8 @@ int OnInit()
    }
    if(!MathIsValidNumber(InpEntryDistance) || !MathIsValidNumber(InpTakeProfit) ||
       !MathIsValidNumber(InpStopLoss) || InpEntryDistance<=0 || InpTakeProfit<=0 ||
-      InpStopLoss<=0 || InpMagic==0 || InpRetrySeconds<1 || !ValidVolume())
+      InpStopLoss<=0 || InpMagic==0 || InpRetrySeconds<1 ||
+      InpCloseBeforeSessionEndMinutes<1 || InpCloseBeforeSessionEndMinutes>=1440 || !ValidVolume())
    {
       Print("Invalid distance, volume, magic or retry interval.");
       return INIT_PARAMETERS_INCORRECT;
@@ -259,9 +262,108 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
    Flatten();
 }
 
+// Find the final tradable instant within this D1 day, including sessions
+// that started on the previous calendar date and cross midnight.
+datetime DailyCutoff(const datetime day)
+{
+   MqlDateTime date={};
+   if(!TimeToStruct(day,date)) return 0;
+   date.hour=0; date.min=0; date.sec=0;
+   datetime midnight=StructToTime(date);
+   datetime boundary=day+PeriodSeconds(PERIOD_D1);
+   datetime latest=0;
+   for(int offset=-1;offset<=1;offset++)
+   {
+      datetime base=midnight+offset*86400;
+      if(base>=boundary) continue;
+      MqlDateTime session_date={};
+      if(!TimeToStruct(base,session_date)) return 0;
+      for(uint index=0;index<128;index++)
+      {
+         datetime from=0,to=0;
+         if(!SymbolInfoSessionTrade(_Symbol,(ENUM_DAY_OF_WEEK)session_date.day_of_week,index,from,to))
+            break;
+         long start=(long)from,end=(long)to;
+         if(start<0 || start>=86400 || end<0 || end>172800) continue;
+         if(end<=start) end+=86400;
+         datetime begin=base+start, finish=base+end;
+         if(begin<day) begin=day;
+         if(finish>boundary) finish=boundary;
+         if(finish>begin && finish>latest) latest=finish;
+      }
+   }
+   if(latest==0) return 0;
+   datetime cutoff=latest-InpCloseBeforeSessionEndMinutes*60;
+   return cutoff>day?cutoff:day;
+}
+
+void RequestCleanup(const datetime when)
+{
+   g_cleanup=true;
+   Mark("cleanup",when);
+}
+
+bool PastCutoff(const datetime now)
+{
+   if(g_day==0 || now<=0) return false;
+   if(g_cutoff==0) g_cutoff=DailyCutoff(g_day);
+   if(!g_eod_locked && ((g_cutoff>0 && now>=g_cutoff) ||
+                         now>=g_day+PeriodSeconds(PERIOD_D1)))
+   {
+      g_eod_locked=true;
+      Mark("eod",g_day);
+      RequestCleanup(now);
+      Print("Daily cutoff reached; closing all GGSystem exposure.");
+   }
+   return g_eod_locked;
+}
+
+// When the terminal missed the cutoff, old exposure must be removed before
+// allowing the next day's orders. Never mix a new pair with old exposure.
+bool HasOldExposure()
+{
+   for(int i=OrdersTotal()-1;i>=0;i--)
+   {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket==0) return true;
+      if(OrderGetString(ORDER_SYMBOL)==_Symbol &&
+         (ulong)OrderGetInteger(ORDER_MAGIC)==InpMagic &&
+         (datetime)OrderGetInteger(ORDER_TIME_SETUP)<g_day) return true;
+   }
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0) return true;
+      if(PositionGetString(POSITION_SYMBOL)==_Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC)==InpMagic &&
+         (datetime)PositionGetInteger(POSITION_TIME)<g_day) return true;
+   }
+   return false;
+}
+
+datetime BrokerNow()
+{
+   return g_live?TimeTradeServer():TimeCurrent();
+}
+
 void OnTimer()
 {
-   if(g_cleanup || TPLocked()) Flatten();
+   datetime now=BrokerNow();
+   // If attached/restarted with no fresh tick, recover the latest known day
+   // solely for cleanup; never submit an entry from this timer.
+   if(g_day==0)
+   {
+      datetime last=iTime(_Symbol,PERIOD_D1,0);
+      if(last>0 && now>=last)
+      {
+         if(now>=last+PeriodSeconds(PERIOD_D1) ||
+            (DailyCutoff(last)>0 && now>=DailyCutoff(last)) ||
+            Marked("eod",last) || g_tp_time>=last)
+            Flatten();
+      }
+   }
+   bool end=PastCutoff(now);
+   if(g_cleanup || TPLocked() || end) Flatten();
 }
 
 void Seen(const ENUM_ORDER_TYPE type)
@@ -319,6 +421,13 @@ bool Expiration(const datetime now,ENUM_ORDER_TYPE_TIME &mode,datetime &expires)
 {
    long allowed=SymbolInfoInteger(_Symbol,SYMBOL_EXPIRATION_MODE);
    expires=0;
+   if(g_cutoff<=now) return false;
+   if((allowed & SYMBOL_EXPIRATION_SPECIFIED)!=0)
+   {
+      mode=ORDER_TIME_SPECIFIED;
+      expires=g_cutoff;
+      return true;
+   }
    if((allowed & SYMBOL_EXPIRATION_DAY)!=0)
    {
       mode=ORDER_TIME_DAY;
@@ -329,11 +438,6 @@ bool Expiration(const datetime now,ENUM_ORDER_TYPE_TIME &mode,datetime &expires)
    date.hour=23; date.min=59; date.sec=59;
    expires=StructToTime(date);
    if(expires<=now) return false;
-   if((allowed & SYMBOL_EXPIRATION_SPECIFIED)!=0)
-   {
-      mode=ORDER_TIME_SPECIFIED;
-      return true;
-   }
    if((allowed & SYMBOL_EXPIRATION_SPECIFIED_DAY)!=0)
    {
       mode=ORDER_TIME_SPECIFIED_DAY;
@@ -352,6 +456,9 @@ bool Uncertain(const uint code)
 // Returns true if this side must not be submitted again today.
 bool Place(const bool buy,const MqlTick &tick)
 {
+   datetime now=BrokerNow();
+   if(now<=0 || PastCutoff(now) || g_cleanup || TPLocked() || g_cutoff==0)
+      return false;
    double entry=buy?g_levels.buy_entry:g_levels.sell_entry;
    double sl=buy?g_levels.buy_sl:g_levels.sell_sl;
    double tp=buy?g_levels.buy_tp:g_levels.sell_tp;
@@ -365,7 +472,7 @@ bool Place(const bool buy,const MqlTick &tick)
 
    ENUM_ORDER_TYPE_TIME mode=ORDER_TIME_DAY;
    datetime expires=0;
-   if(!Expiration(tick.time,mode,expires)) return false;
+   if(!Expiration(now,mode,expires)) return false;
    MqlTradeRequest req={};
    MqlTradeCheckResult check={};
    MqlTradeResult res={};
@@ -427,6 +534,9 @@ void OnTick()
          if(GlobalVariableGet(StateKey("day"),value)) previous=(datetime)value;
       }
       g_day=daily[0].time;
+      g_eod_locked=Marked("eod",g_day);
+      g_cutoff=DailyCutoff(g_day);
+      if(HasOldExposure()) RequestCleanup(tick.time);
       g_history_from=(previous>0 && previous<g_day)?previous:g_day;
       g_next_attempt=0;
       g_buy_done=Marked("buy",g_day);
@@ -439,7 +549,9 @@ void OnTick()
                   TimeToString(g_day,TIME_DATE|TIME_MINUTES),daily[0].open,
                   g_eligible?"yes":"no",g_levels_ok?"valid":"invalid tick grid");
    }
-   if(g_cleanup || TPLocked()) { Flatten(); return; }
+   bool end=PastCutoff(BrokerNow());
+   if(g_cleanup || TPLocked() || end) { Flatten(); return; }
+   if(g_cutoff==0) return; // unavailable session schedule: fail closed
    if(tick.time<g_next_attempt) return;
    g_next_attempt=tick.time+InpRetrySeconds;
    if(!RecoverTP(tick.time)) return;
@@ -452,7 +564,7 @@ void OnTick()
    {
       // A sell TP can execute while the first submission is being processed.
       if(!RecoverTP(TimeCurrent())) return;
-      if(g_cleanup || TPLocked()) { Flatten(); return; }
+      if(g_cleanup || TPLocked() || PastCutoff(BrokerNow())) { Flatten(); return; }
       g_buy_done=Place(true,tick);
    }
 }
