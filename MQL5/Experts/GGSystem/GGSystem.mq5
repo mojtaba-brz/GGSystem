@@ -20,7 +20,7 @@ bool g_live=false;
 string g_key="";
 GGLevels g_levels;
 bool g_levels_ok=false;
-datetime g_tp_time=0;
+datetime g_tp_time=0, g_history_from=0;
 bool g_cleanup=false;
 CTrade g_trade;
 
@@ -234,7 +234,7 @@ void Flatten()
 // Recovery when a TP was executed while the terminal was disconnected or restarted.
 bool RecoverTP(const datetime now)
 {
-   if(!HistorySelect(g_day,now)) return false;
+   if(!HistorySelect(g_history_from>0?g_history_from:g_day,now)) return false;
    datetime latest=0;
    for(int i=HistoryDealsTotal()-1;i>=0;i--)
    {
@@ -242,7 +242,7 @@ bool RecoverTP(const datetime now)
       if(deal==0) return false;
       if(!IsOwnTP(deal)) continue;
       datetime when=(datetime)HistoryDealGetInteger(deal,DEAL_TIME);
-      if(when>=g_day && when>latest) latest=when;
+      if(when>latest) latest=when;
    }
    if(latest>g_tp_time) LockForTP(latest);
    return true;
@@ -420,7 +420,14 @@ void OnTick()
    {
       if(daily[0].time<g_day) return; // do not roll back on stale series data
       bool rollover=(g_day!=0);
+      datetime previous=g_day;
+      if(!rollover && g_live)
+      {
+         double value=0;
+         if(GlobalVariableGet(StateKey("day"),value)) previous=(datetime)value;
+      }
       g_day=daily[0].time;
+      g_history_from=(previous>0 && previous<g_day)?previous:g_day;
       g_next_attempt=0;
       g_buy_done=Marked("buy",g_day);
       g_sell_done=Marked("sell",g_day);
