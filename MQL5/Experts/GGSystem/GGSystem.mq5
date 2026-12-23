@@ -5,15 +5,15 @@
 #include <GGSystem/GGLevels.mqh>
 #include <Trade/Trade.mqh>
 
-input double InpEntryDistance = 15.0; // USD price distance from D1 open
-input double InpTakeProfit    = 15.0; // USD price distance from entry
-input double InpStopLoss      = 15.0; // USD price distance from entry
-input double InpLots          = 0.01;
+input double InpEntryDistance = 15.0; // Entry Dist
+input double InpTakeProfit    = 15.0; // TP Diff
+input double InpStopLoss      = 15.0; // SL Diff
+input double InpLots          = 0.01; // Lot
 input ulong  InpMagic         = 26001223;
 input bool   InpTradeCurrentDayOnStart = false;
 input int    InpRetrySeconds  = 30;
-input ulong  InpCloseDeviationPoints = 20; // market-close deviation
-input int    InpCloseBeforeSessionEndMinutes = 5;
+input ulong  InpCloseDeviationPoints = 10; // market-close deviation
+input int    InpCloseBeforeSessionEndMinutes = 200;
 
 datetime g_day=0, g_next_attempt=0;
 bool g_eligible=false, g_buy_done=false, g_sell_done=false;
