@@ -21,7 +21,7 @@ bool g_live=false;
 string g_key="";
 GGLevels g_levels;
 bool g_levels_ok=false;
-datetime g_tp_time=0, g_history_from=0, g_cutoff=0;
+datetime g_tp_time=0, g_sl_time=0, g_history_from=0, g_cutoff=0;
 bool g_eod_locked=false;
 bool g_cleanup=false;
 CTrade g_trade;
@@ -114,6 +114,7 @@ int OnInit()
    {
       double value=0;
       if(GlobalVariableGet(StateKey("tp"),value)) g_tp_time=(datetime)value;
+      if(GlobalVariableGet(StateKey("sl"),value)) g_sl_time=(datetime)value;
       g_cleanup=GlobalVariableCheck(StateKey("cleanup"));
    }
    g_trade.SetExpertMagicNumber(InpMagic);
@@ -156,14 +157,14 @@ bool RemoveOldOrder(const ulong ticket)
    return true;
 }
 
-// Match only confirmed broker TP exit deals belonging to this EA.
-bool IsOwnTP(const ulong deal)
+// Match only confirmed broker TP/SL exit deals belonging to this EA.
+bool IsOwnExit(const ulong deal,const ENUM_DEAL_REASON reason)
 {
    if(deal==0) return false;
    ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal,DEAL_ENTRY);
    return HistoryDealGetString(deal,DEAL_SYMBOL)==_Symbol &&
           (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==InpMagic &&
-          (ENUM_DEAL_REASON)HistoryDealGetInteger(deal,DEAL_REASON)==DEAL_REASON_TP &&
+          (ENUM_DEAL_REASON)HistoryDealGetInteger(deal,DEAL_REASON)==reason &&
           (entry==DEAL_ENTRY_OUT || entry==DEAL_ENTRY_OUT_BY);
 }
 
@@ -183,8 +184,22 @@ bool TPLocked()
    return g_day>0 && g_tp_time>=g_day;
 }
 
-// Cancel pending orders before closing positions. Retry any residual exposure.
-void Flatten()
+void LockForSL(const datetime when)
+{
+   if(when<=g_sl_time) return;
+   g_sl_time=when;
+   Mark("sl",g_sl_time);
+   PrintFormat("SL executed at %s: cancelling remaining GGSystem pending orders.",
+               TimeToString(when,TIME_DATE|TIME_SECONDS));
+}
+
+bool SLLocked()
+{
+   return g_day>0 && g_sl_time>=g_day;
+}
+
+// Pending orders only: SL must not close an already-open opposite position.
+bool CancelPending()
 {
    bool clean=true;
    for(int i=OrdersTotal()-1;i>=0;i--)
@@ -195,6 +210,19 @@ void Flatten()
          (ulong)OrderGetInteger(ORDER_MAGIC)!=InpMagic) continue;
       if(!RemoveOldOrder(ticket)) clean=false;
    }
+   for(int i=OrdersTotal()-1;i>=0;i--)
+   {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket==0 || (OrderGetString(ORDER_SYMBOL)==_Symbol &&
+         (ulong)OrderGetInteger(ORDER_MAGIC)==InpMagic)) clean=false;
+   }
+   return clean;
+}
+
+// Cancel pending orders before closing positions. Retry any residual exposure.
+void Flatten()
+{
+   bool clean=CancelPending();
    for(int i=PositionsTotal()-1;i>=0;i--)
    {
       ulong ticket=PositionGetTicket(i);
@@ -234,20 +262,21 @@ void Flatten()
    }
 }
 
-// Recovery when a TP was executed while the terminal was disconnected or restarted.
-bool RecoverTP(const datetime now)
+// Recover TP and SL exits missed during a disconnect or restart.
+bool RecoverExits(const datetime now)
 {
    if(!HistorySelect(g_history_from>0?g_history_from:g_day,now)) return false;
-   datetime latest=0;
+   datetime latest_tp=0, latest_sl=0;
    for(int i=HistoryDealsTotal()-1;i>=0;i--)
    {
       ulong deal=HistoryDealGetTicket(i);
       if(deal==0) return false;
-      if(!IsOwnTP(deal)) continue;
       datetime when=(datetime)HistoryDealGetInteger(deal,DEAL_TIME);
-      if(when>latest) latest=when;
+      if(when>latest_tp && IsOwnExit(deal,DEAL_REASON_TP)) latest_tp=when;
+      if(when>latest_sl && IsOwnExit(deal,DEAL_REASON_SL)) latest_sl=when;
    }
-   if(latest>g_tp_time) LockForTP(latest);
+   if(latest_tp>g_tp_time) LockForTP(latest_tp);
+   if(latest_sl>g_sl_time) LockForSL(latest_sl);
    return true;
 }
 
@@ -255,11 +284,22 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
                         const MqlTradeRequest &request,const MqlTradeResult &result)
 {
    if(trans.type!=TRADE_TRANSACTION_DEAL_ADD || trans.deal==0) return;
-   if(!HistoryDealSelect(trans.deal) || !IsOwnTP(trans.deal)) return;
+   if(!HistoryDealSelect(trans.deal)) return;
    datetime when=(datetime)HistoryDealGetInteger(trans.deal,DEAL_TIME);
    if(when<=0) return;
-   LockForTP(when);
-   Flatten();
+   if(IsOwnExit(trans.deal,DEAL_REASON_TP))
+   {
+      LockForTP(when);
+      Flatten();
+   }
+   else if(IsOwnExit(trans.deal,DEAL_REASON_SL))
+   {
+      LockForSL(when);
+      datetime current=iTime(_Symbol,PERIOD_D1,0);
+      if(current<g_day) current=g_day;
+      // Do not cancel today's orders for a delayed prior-day SL notification.
+      if(current>0 && when>=current) CancelPending();
+   }
 }
 
 // Find the final tradable instant within this D1 day, including sessions
@@ -360,10 +400,12 @@ void OnTimer()
             (DailyCutoff(last)>0 && now>=DailyCutoff(last)) ||
             Marked("eod",last) || g_tp_time>=last)
             Flatten();
+         else if(g_sl_time>=last) CancelPending();
       }
    }
    bool end=PastCutoff(now);
    if(g_cleanup || TPLocked() || end) Flatten();
+   else if(SLLocked()) CancelPending();
 }
 
 void Seen(const ENUM_ORDER_TYPE type)
@@ -457,7 +499,7 @@ bool Uncertain(const uint code)
 bool Place(const bool buy,const MqlTick &tick)
 {
    datetime now=BrokerNow();
-   if(now<=0 || PastCutoff(now) || g_cleanup || TPLocked() || g_cutoff==0)
+   if(now<=0 || PastCutoff(now) || g_cleanup || TPLocked() || SLLocked() || g_cutoff==0)
       return false;
    double entry=buy?g_levels.buy_entry:g_levels.sell_entry;
    double sl=buy?g_levels.buy_sl:g_levels.sell_sl;
@@ -551,20 +593,23 @@ void OnTick()
    }
    bool end=PastCutoff(BrokerNow());
    if(g_cleanup || TPLocked() || end) { Flatten(); return; }
-   if(g_cutoff==0) return; // unavailable session schedule: fail closed
+   if(SLLocked()) CancelPending(); // keep retrying while still checking for a later TP
    if(tick.time<g_next_attempt) return;
    g_next_attempt=tick.time+InpRetrySeconds;
-   if(!RecoverTP(tick.time)) return;
+   if(!RecoverExits(tick.time)) return;
    if(g_cleanup || TPLocked()) { Flatten(); return; }
+   if(SLLocked()) { CancelPending(); return; }
+   if(g_cutoff==0) return; // unavailable session schedule: fail closed
    if(!Reconcile(tick.time) || !g_eligible || !g_levels_ok) return;
    if(g_buy_done && g_sell_done) return;
    if(!Mark("day",g_day)) return;
    if(!g_sell_done) g_sell_done=Place(false,tick);
    if(!g_buy_done)
    {
-      // A sell TP can execute while the first submission is being processed.
-      if(!RecoverTP(TimeCurrent())) return;
+      // A sell TP or SL can execute during the first submission.
+      if(!RecoverExits(TimeCurrent())) return;
       if(g_cleanup || TPLocked() || PastCutoff(BrokerNow())) { Flatten(); return; }
+      if(SLLocked()) { CancelPending(); return; }
       g_buy_done=Place(true,tick);
    }
 }
