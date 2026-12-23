@@ -3,6 +3,7 @@
 #property strict
 #property description "Daily open XAUUSD mean-reversion limit orders"
 #include <GGSystem/GGLevels.mqh>
+#include <Trade/Trade.mqh>
 
 input double InpEntryDistance = 15.0; // USD price distance from D1 open
 input double InpTakeProfit    = 15.0; // USD price distance from entry
@@ -11,6 +12,7 @@ input double InpLots          = 0.01;
 input ulong  InpMagic         = 26001223;
 input bool   InpTradeCurrentDayOnStart = false;
 input int    InpRetrySeconds  = 30;
+input ulong  InpCloseDeviationPoints = 20; // market-close deviation
 
 datetime g_day=0, g_next_attempt=0;
 bool g_eligible=false, g_buy_done=false, g_sell_done=false;
@@ -18,6 +20,9 @@ bool g_live=false;
 string g_key="";
 GGLevels g_levels;
 bool g_levels_ok=false;
+datetime g_tp_time=0;
+bool g_cleanup=false;
+CTrade g_trade;
 
 bool ValidVolume()
 {
@@ -102,8 +107,27 @@ int OnInit()
    g_key=StringFormat("GG.%I64d.%I64u.%08X",
                       AccountInfoInteger(ACCOUNT_LOGIN),InpMagic,
                       HashString(AccountInfoString(ACCOUNT_SERVER)+"|"+_Symbol));
+   if(g_live)
+   {
+      double value=0;
+      if(GlobalVariableGet(StateKey("tp"),value)) g_tp_time=(datetime)value;
+      g_cleanup=GlobalVariableCheck(StateKey("cleanup"));
+   }
+   g_trade.SetExpertMagicNumber(InpMagic);
+   g_trade.SetDeviationInPoints(InpCloseDeviationPoints);
+   g_trade.SetAsyncMode(false);
+   if(!EventSetTimer(1))
+   {
+      Print("Cannot create cleanup timer.");
+      return INIT_FAILED;
+   }
    Print("GGSystem initialized. Waiting for broker D1 data.");
    return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
 }
 
 bool IsLimit(const ENUM_ORDER_TYPE type)
@@ -127,6 +151,117 @@ bool RemoveOldOrder(const ulong ticket)
       return false;
    }
    return true;
+}
+
+// Match only confirmed broker TP exit deals belonging to this EA.
+bool IsOwnTP(const ulong deal)
+{
+   if(deal==0) return false;
+   ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal,DEAL_ENTRY);
+   return HistoryDealGetString(deal,DEAL_SYMBOL)==_Symbol &&
+          (ulong)HistoryDealGetInteger(deal,DEAL_MAGIC)==InpMagic &&
+          (ENUM_DEAL_REASON)HistoryDealGetInteger(deal,DEAL_REASON)==DEAL_REASON_TP &&
+          (entry==DEAL_ENTRY_OUT || entry==DEAL_ENTRY_OUT_BY);
+}
+
+void LockForTP(const datetime when)
+{
+   if(when<=0) return;
+   if(when>g_tp_time) g_tp_time=when;
+   g_cleanup=true;
+   // Persist both the outstanding cleanup and the TP time; history is a fallback.
+   Mark("cleanup",g_tp_time);
+   Mark("tp",g_tp_time);
+   PrintFormat("TP executed at %s: closing GGSystem exposure.",TimeToString(when,TIME_DATE|TIME_SECONDS));
+}
+
+bool TPLocked()
+{
+   return g_day>0 && g_tp_time>=g_day;
+}
+
+// Cancel pending orders before closing positions. Retry any residual exposure.
+void Flatten()
+{
+   bool clean=true;
+   for(int i=OrdersTotal()-1;i>=0;i--)
+   {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket==0) { clean=false; continue; }
+      if(OrderGetString(ORDER_SYMBOL)!=_Symbol ||
+         (ulong)OrderGetInteger(ORDER_MAGIC)!=InpMagic) continue;
+      if(!RemoveOldOrder(ticket)) clean=false;
+   }
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0) { clean=false; continue; }
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      if(!g_trade.SetTypeFillingBySymbol(_Symbol))
+      {
+         clean=false;
+         continue;
+      }
+      bool sent=g_trade.PositionClose(ticket,InpCloseDeviationPoints);
+      uint code=g_trade.ResultRetcode();
+      if(!sent || code!=TRADE_RETCODE_DONE)
+      {
+         PrintFormat("Close position %I64u: %u %s",ticket,code,g_trade.ResultRetcodeDescription());
+         clean=false;
+      }
+   }
+   // Re-read live state; a fill can race a cancellation or a partial close.
+   for(int i=OrdersTotal()-1;i>=0;i--)
+   {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket==0 || (OrderGetString(ORDER_SYMBOL)==_Symbol &&
+         (ulong)OrderGetInteger(ORDER_MAGIC)==InpMagic)) clean=false;
+   }
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || (PositionGetString(POSITION_SYMBOL)==_Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC)==InpMagic)) clean=false;
+   }
+   if(clean && g_cleanup)
+   {
+      if(!g_live || !GlobalVariableCheck(StateKey("cleanup")) || Unmark("cleanup"))
+         g_cleanup=false;
+   }
+}
+
+// Recovery when a TP was executed while the terminal was disconnected or restarted.
+bool RecoverTP(const datetime now)
+{
+   if(!HistorySelect(g_day,now)) return false;
+   datetime latest=0;
+   for(int i=HistoryDealsTotal()-1;i>=0;i--)
+   {
+      ulong deal=HistoryDealGetTicket(i);
+      if(deal==0) return false;
+      if(!IsOwnTP(deal)) continue;
+      datetime when=(datetime)HistoryDealGetInteger(deal,DEAL_TIME);
+      if(when>=g_day && when>latest) latest=when;
+   }
+   if(latest>g_tp_time) LockForTP(latest);
+   return true;
+}
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,const MqlTradeResult &result)
+{
+   if(trans.type!=TRADE_TRANSACTION_DEAL_ADD || trans.deal==0) return;
+   if(!HistoryDealSelect(trans.deal) || !IsOwnTP(trans.deal)) return;
+   datetime when=(datetime)HistoryDealGetInteger(trans.deal,DEAL_TIME);
+   if(when<=0) return;
+   LockForTP(when);
+   Flatten();
+}
+
+void OnTimer()
+{
+   if(g_cleanup || TPLocked()) Flatten();
 }
 
 void Seen(const ENUM_ORDER_TYPE type)
@@ -297,11 +432,20 @@ void OnTick()
                   TimeToString(g_day,TIME_DATE|TIME_MINUTES),daily[0].open,
                   g_eligible?"yes":"no",g_levels_ok?"valid":"invalid tick grid");
    }
+   if(g_cleanup || TPLocked()) { Flatten(); return; }
    if(tick.time<g_next_attempt) return;
    g_next_attempt=tick.time+InpRetrySeconds;
+   if(!RecoverTP(tick.time)) return;
+   if(g_cleanup || TPLocked()) { Flatten(); return; }
    if(!Reconcile(tick.time) || !g_eligible || !g_levels_ok) return;
    if(g_buy_done && g_sell_done) return;
    if(!Mark("day",g_day)) return;
    if(!g_sell_done) g_sell_done=Place(false,tick);
-   if(!g_buy_done) g_buy_done=Place(true,tick);
+   if(!g_buy_done)
+   {
+      // A sell TP can execute while the first submission is being processed.
+      if(!RecoverTP(TimeCurrent())) return;
+      if(g_cleanup || TPLocked()) { Flatten(); return; }
+      g_buy_done=Place(true,tick);
+   }
 }
